@@ -83,6 +83,7 @@ cargo test --locked --workspace   # тесты
 cargo build --locked -p plugin
 python3 tests/profile_smoke.py target/debug/plugin ../YaJarvis/models
 sh build.sh                       # dist/jarvis-plugin-arm64.zip и jarvis-plugin-armv7.zip
+PLUGIN_ARCHES=android-arm64 sh build.sh   # dist/jarvis-plugin-android-arm64.zip (Android, нужен ANDROID_NDK_HOME)
 ```
 
 Для `build.sh` нужны Rust, [zig](https://ziglang.org) и `cargo-zigbuild`.
