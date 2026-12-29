@@ -3,6 +3,7 @@ use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer, Result};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
+mod profile;
 mod storage;
 mod training;
 mod training_background;

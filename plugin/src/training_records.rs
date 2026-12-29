@@ -1,5 +1,6 @@
 //! The optional training plugin owns the recording buffer, local dataset, and Yandex Disk sync.
 use crate::{
+    profile::Profile,
     storage::{rand_hex, write_atomic},
     training_background::Recorder,
     training_yadisk::{RemoteClip, YandexDisk},
@@ -56,6 +57,7 @@ pub struct Clip {
 
 #[derive(Default)]
 struct Observe {
+    profile: Profile,
     near: Option<Instant>,
     background: Option<Instant>,
 }
@@ -129,6 +131,10 @@ impl Records {
         records
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.root
+    }
+
     pub fn kick_startup_offload(self: &Arc<Self>) {
         if self.yadisk.is_connected() {
             self.start_offload();
@@ -148,11 +154,14 @@ impl Records {
         self.background.close();
     }
 
-    pub fn sample_kind(&self, hit: bool, prob: f32, loud: bool) -> Option<&'static str> {
+    pub fn sample_kind(&self, profile: &Profile, hit: bool, prob: f32, loud: bool) -> Option<&'static str> {
         if hit {
             return Some("pos");
         }
         let mut s = self.sample.lock().unwrap();
+        if &s.profile != profile {
+            *s = Observe { profile: profile.clone(), ..Observe::default() };
+        }
         if (0.35..0.99).contains(&prob)
             && s.near
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
@@ -193,6 +202,7 @@ impl Records {
     pub fn save_soon(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
+        profile: Profile,
         kind: &'static str,
         pcm: Vec<i16>,
         prob: f32,
@@ -213,6 +223,7 @@ impl Records {
             }
             let _reset = PendingReset(&records.write_pending);
             let _guard = records.save_lock.lock().await;
+            let wake_id = wake_id.map(|id| format!("{}:{id}", profile.id()));
             let mut actual_kind = kind.to_string();
             let mut reviewed = false;
             if let Some(wid) = &wake_id {
@@ -228,6 +239,7 @@ impl Records {
             let save_kind = actual_kind.clone();
             let saved = tokio::task::spawn_blocking(move || {
                 files.save_with_meta(
+                    &profile,
                     &save_kind,
                     &pcm,
                     prob,
@@ -624,8 +636,56 @@ impl Records {
         clips
     }
 
+    // Keep refinement bounded on small stations. Only explicit answers and
+    // background may train the classifier. Never assume that a hit is correct.
+    pub async fn examples(self: &Arc<Self>, profile: &Profile) -> Result<Vec<jarvis_wake_train::Example>, String> {
+        let records = self.clone();
+        let mut clips = tokio::task::spawn_blocking(move || {
+            let _lock = records.files.lock().unwrap();
+            records.list_local().into_iter()
+                .map(|c| (c.time, c.kind, c.name)).collect::<Vec<_>>()
+        }).await.map_err(|e| e.to_string())?;
+        if self.yadisk.is_connected() {
+            clips.extend(self.yadisk.list_clips(true).await?.into_iter().map(|c| (c.time, c.kind, c.name)));
+        }
+        clips.sort_unstable_by(|a, b| b.cmp(a));
+        let mut seen = HashSet::new();
+        let mut examples = Vec::new();
+        let header = pcm_wav(&[]);
+        let (mut pos, mut false_hits, mut background) = (16, 16, 6);
+        for (_, kind, name) in clips {
+            if !profile.owns(&name) || !seen.insert(clip_stem(&name).to_owned()) {
+                continue;
+            }
+            let remaining = match kind.as_str() {
+                "pos" if name.ends_with("_r.wav") => &mut pos,
+                "false" if name.ends_with("_r.wav") => &mut false_hits,
+                "bg" => &mut background,
+                _ => continue,
+            };
+            if *remaining == 0 {
+                continue;
+            }
+            let wav = self.read(&kind, &name).await?;
+            // Only our own mono PCM16, 16 kHz, fixed-header short clips.
+            if !(44 + RATE..=44 + RATE * 6).contains(&wav.len())
+                || !wav.starts_with(b"RIFF") || wav[8..40] != header[8..40]
+            {
+                continue;
+            }
+            *remaining -= 1;
+            examples.push(jarvis_wake_train::Example {
+                positive: kind == "pos",
+                trigger_ms: parse_trigger_ms(&name),
+                pcm: wav[44..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect(),
+            });
+        }
+        Ok(examples)
+    }
+
     pub async fn snapshot(
         self: &Arc<Self>,
+        profile: &Profile,
         mode: bool,
         voice_review: bool,
         limit: i64,
@@ -633,7 +693,8 @@ impl Records {
         force_refresh: bool,
     ) -> Value {
         let records = self.clone();
-        let (local_clips, used_clips, legacy_bytes, max_limit_mb, has_offloadable) =
+        let selected = profile.clone();
+        let (local_clips, used_clips, legacy_bytes, max_limit_mb, has_offloadable, can_refine) =
             tokio::task::spawn_blocking(move || {
                 let _lock = records.files.lock().unwrap();
                 let clips = records.list_local();
@@ -651,13 +712,17 @@ impl Records {
                     crate::storage::free_bytes(&records.root),
                 );
                 let has_offloadable = records.has_offloadable();
-                (clips, used_clips, legacy_bytes, max_limit_mb, has_offloadable)
+                let can_refine = !selected.id().is_empty()
+                    && selected.named_model(&records.root)
+                        .is_ok_and(|(_, bytes)| jarvis_wake_train::can_refine(&bytes));
+                (clips, used_clips, legacy_bytes, max_limit_mb, has_offloadable, can_refine)
             })
             .await
-            .unwrap_or_else(|_| (Vec::new(), 0, 0, MAX_LIMIT_MB, false));
+            .unwrap_or_else(|_| (Vec::new(), 0, 0, MAX_LIMIT_MB, false, false));
 
-        let local_count = local_clips.len();
         let mut clips = local_clips;
+        clips.retain(|c| profile.owns(&c.name));
+        let local_count = clips.len();
         let mut seen: HashSet<(String, String)> = clips
             .iter()
             .map(|c| (c.kind.clone(), c.name.clone()))
@@ -673,7 +738,7 @@ impl Records {
             match self.yadisk.list_clips(force_refresh).await {
                 Ok(remote) => {
                     self.start_prefetch(remote.clone());
-                    for rc in remote {
+                    for rc in remote.into_iter().filter(|rc| profile.owns(&rc.name)) {
                         if seen.insert((rc.kind.clone(), rc.name.clone())) {
                             remote_count += 1;
                             clips.push(Clip {
@@ -705,6 +770,8 @@ impl Records {
             cloud_error
         };
         json!({
+            "profile_id": profile.id(),
+            "can_refine": can_refine,
             "mode": mode,
             "voice_review": voice_review,
             "limit_mb": limit.clamp(1, MAX_LIMIT_MB),
@@ -725,6 +792,7 @@ impl Records {
         })
     }
 
+    #[cfg(test)]
     fn save(
         &self,
         kind: &str,
@@ -738,6 +806,7 @@ impl Records {
         })
     }
 
+    #[cfg(test)]
     fn save_with_free(
         &self,
         kind: &str,
@@ -747,12 +816,13 @@ impl Records {
         limit_mb: i64,
         free_bytes: impl FnOnce() -> Option<u64>,
     ) -> Result<bool, String> {
-        self.save_with_meta(kind, pcm, prob, trigger_ms, limit_mb, false, free_bytes)
+        self.save_with_meta(&Profile::default(), kind, pcm, prob, trigger_ms, limit_mb, false, free_bytes)
             .map(|name| name.is_some())
     }
 
     fn save_with_meta(
         &self,
+        profile: &Profile,
         kind: &str,
         pcm: &[i16],
         prob: f32,
@@ -775,7 +845,8 @@ impl Records {
         let trigger_part = trigger_ms.map(|ms| format!("_t{ms}")).unwrap_or_default();
         let reviewed_part = if reviewed { "_r" } else { "" };
         let name = format!(
-            "{}-{}_p{}{trigger_part}{reviewed_part}.wav",
+            "{}{}-{}_p{}{trigger_part}{reviewed_part}.wav",
+            profile.prefix(),
             jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S"),
             rand_hex(5),
             (prob.clamp(0.0, 1.0) * 100.0) as u32
@@ -1004,6 +1075,7 @@ impl Records {
     /// Переместить (или сохранить с пометкой `_r`) запись конкретного wake-события по голосовой разметке.
     pub async fn review_wake(
         self: &Arc<Self>,
+        profile: &Profile,
         wake_id: &str,
         label: &str,
         pcm: &[i16],
@@ -1021,6 +1093,8 @@ impl Records {
         if !matches!(label, "false" | "pos") {
             return Err("Неверная метка разметки".into());
         }
+        let scoped = format!("{}:{wake_id}", profile.id());
+        let wake_id = scoped.as_str();
         let _guard = self.save_lock.lock().await;
         if let Some((cur_kind, cur_name)) = self.find_wake(wake_id) {
             let new_name = self.move_clip_returning_name(&cur_kind, &cur_name, label).await?;
@@ -1043,11 +1117,13 @@ impl Records {
             pending.insert(wake_id.to_owned(), label.to_owned());
         }
         let records = self.clone();
+        let profile = profile.clone();
         let pcm_owned = pcm.to_vec();
         let label_owned = label.to_owned();
         let trigger_ms = Some((pcm.len() * 1000 / RATE) as u32);
         let saved = tokio::task::spawn_blocking(move || {
             records.save_with_meta(
+                &profile,
                 &label_owned,
                 &pcm_owned,
                 prob,
@@ -1075,21 +1151,24 @@ impl Records {
         }))
     }
 
-    pub async fn clear(self: &Arc<Self>) -> Result<(), String> {
+    pub async fn clear(self: &Arc<Self>, profile: &Profile) -> Result<(), String> {
+        let _guard = self.save_lock.lock().await;
         let records = self.clone();
+        let local = profile.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = records.files.lock().unwrap();
-            for clip in records.list_local() {
+            let mut clips = records.list_local();
+            clips.extend(records.list_dir(REVIEW_CACHE));
+            for clip in clips.into_iter().filter(|c| local.owns(&c.name)) {
                 fs::remove_file(records.path(clip.dir, &clip.kind, &clip.name)?)
                     .map_err(|e| e.to_string())?;
             }
-            let _ = fs::remove_dir_all(records.root.join(REVIEW_CACHE));
             Ok::<_, String>(())
         })
         .await
         .map_err(|e| e.to_string())??;
         if self.yadisk.is_connected() {
-            self.yadisk.clear_clips().await?;
+            self.yadisk.clear_clips(profile).await?;
         }
         Ok(())
     }
@@ -1135,15 +1214,21 @@ impl Records {
     pub async fn archive<W: Write + Send + 'static>(
         self: &Arc<Self>,
         data_dir: &Path,
+        profile: &Profile,
         sensitivity: i64,
         output: W,
     ) -> Result<(), String> {
         let root = self.root.clone();
         let data_dir = data_dir.to_path_buf();
-        let model = tokio::task::spawn_blocking(move || {
-            fs::read(root.join("wake.bin.tuned"))
-                .or_else(|_| fs::read(data_dir.join("wake.bin")))
-                .map_err(|e| e.to_string())
+        let selected = profile.clone();
+        let (phrase, model, features) = tokio::task::spawn_blocking(move || {
+            let (phrase, model) = selected.model(&root, &data_dir)?;
+            let features = if model.starts_with(b"OWWH") || model.starts_with(b"OWH2") {
+                Some(fs::read(data_dir.join("oww.bin")).map_err(|_| "Нет признаков openWakeWord")?)
+            } else {
+                None
+            };
+            Ok::<_, String>((phrase, model, features))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -1179,9 +1264,21 @@ impl Records {
             tx.send(("wake.bin".into(), model))
                 .await
                 .map_err(|_| "Поток архива закрыт".to_string())?;
+            if let Some(features) = features {
+                tx.send((
+                    "finetune_oww.py".into(),
+                    include_bytes!("../../lib/assets/finetune_oww.py").to_vec(),
+                ))
+                .await
+                .map_err(|_| "Поток архива закрыт".to_string())?;
+                tx.send(("oww.bin".into(), features))
+                    .await
+                    .map_err(|_| "Поток архива закрыт".to_string())?;
+            }
             tx.send((
                 "wake.json".into(),
-                json!({"sensitivity": sensitivity}).to_string().into_bytes(),
+                json!({"sensitivity": sensitivity, "phrase": phrase, "profile_id": profile.id()})
+                    .to_string().into_bytes(),
             ))
             .await
             .map_err(|_| "Поток архива закрыт".to_string())?;
@@ -1193,7 +1290,7 @@ impl Records {
             .map_err(|_| "Поток архива закрыт".to_string())?;
 
             let mut included = HashSet::<(String, String)>::new();
-            for clip in local_clips {
+            for clip in local_clips.into_iter().filter(|c| profile.owns(&c.name)) {
                 if self.stopped.load(Ordering::Acquire) {
                     return Err("Плагин остановлен".into());
                 }
@@ -1219,6 +1316,7 @@ impl Records {
 
             let pending_remote: Vec<_> = remote_clips
                 .into_iter()
+                .filter(|rc| profile.owns(&rc.name))
                 .filter(|rc| included.insert((rc.kind.clone(), rc.name.clone())))
                 .collect();
             // Скорость упирается в задержку Яндекс Диска на каждый файл, поэтому качаем
@@ -1761,7 +1859,7 @@ mod tests {
         assert_eq!(remaining[0].name, "c1.wav");
 
         // Snapshot shows 1 local + 2 remote clips with storage="yadisk" & remote=true.
-        let snap = records.snapshot(true, false, 10, false, true).await;
+        let snap = records.snapshot(&Profile::default(), true, false, 10, false, true).await;
         assert_eq!(snap["local"], 1);
         assert_eq!(snap["remote"], 2);
         assert_eq!(snap["offload"]["sent"], 2);
@@ -1784,7 +1882,7 @@ mod tests {
 
         let out_zip = root.join("all.zip");
         records
-            .archive(&root, 8, fs::File::create(&out_zip).unwrap())
+            .archive(&root, &Profile::default(), 8, fs::File::create(&out_zip).unwrap())
             .await
             .unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&out_zip).unwrap()).unwrap();
@@ -1820,7 +1918,7 @@ mod tests {
         records.move_clip("near", "n00_t2800.wav", "pos").await.unwrap();
         let _ = records.offload_pending().await.unwrap();
         assert_eq!(records.list_dir(CLIPS).len(), LOCAL_KEEP_REVIEW - 1);
-        let snap2 = records.snapshot(true, false, 10, false, true).await;
+        let snap2 = records.snapshot(&Profile::default(), true, false, 10, false, true).await;
         assert_eq!(snap2["local"], LOCAL_KEEP_REVIEW); // 99 in CLIPS + 1 legacy local_bg.wav in OLD_CLIPS
         for _ in 0..40 {
             if records.list_dir(REVIEW_CACHE).len() >= 1 {
@@ -2005,7 +2103,7 @@ mod tests {
             .save_with_free("near", &[241; 16_000], 0.49, Some(2850), 100, || Some(200 << 20))
             .unwrap();
 
-        let snapshot = records.snapshot(true, true, 100, false, false).await;
+        let snapshot = records.snapshot(&Profile::default(), true, true, 100, false, false).await;
         assert_eq!(snapshot["voice_review"], true);
         assert_eq!(snapshot["limit_mb"], 100);
         assert_eq!(snapshot["local"], 2);
@@ -2018,7 +2116,7 @@ mod tests {
         assert_eq!(saved_clip["trigger_ms"], 2850);
         assert!(reviewed.is_file());
         assert_eq!(
-            records.snapshot(true, false, 101, false, false).await["limit_mb"],
+            records.snapshot(&Profile::default(), true, false, 101, false, false).await["limit_mb"],
             100
         );
         fs::remove_dir_all(root).unwrap();
@@ -2082,7 +2180,7 @@ mod tests {
         fs::write(root.join("wake.bin"), b"model").unwrap();
         let out_zip = root.join("export.zip");
         records
-            .archive(&root, 8, fs::File::create(&out_zip).unwrap())
+            .archive(&root, &Profile::default(), 8, fs::File::create(&out_zip).unwrap())
             .await
             .unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&out_zip).unwrap()).unwrap();
@@ -2107,7 +2205,7 @@ mod tests {
         let rt = tokio::runtime::Handle::current();
 
         // 1) Auto-saved pos clip is moved in-place to false/*_r.wav (no duplicate left in pos).
-        records.save_soon(&rt, "pos", pcm.clone(), 0.91, Some(1500), 10, Some("w111111".into()));
+        records.save_soon(&rt, Profile::default(), "pos", pcm.clone(), 0.91, Some(1500), 10, Some("w111111".into()));
         for _ in 0..40 {
             if records.list_dir(CLIPS).len() == 1 && !records.write_pending.load(Ordering::Acquire) {
                 break;
@@ -2118,7 +2216,7 @@ mod tests {
         assert_eq!(records.list_dir(CLIPS)[0].kind, "pos");
         assert!(!records.list_dir(CLIPS)[0].reviewed);
 
-        let moved = records.review_wake("w111111", "false", &pcm, 0.91, 10).await.unwrap();
+        let moved = records.review_wake(&Profile::default(), "w111111", "false", &pcm, 0.91, 10).await.unwrap();
         assert_eq!(moved["status"], "updated");
         assert_eq!(moved["kind"], "false");
         assert_eq!(moved["reviewed"], true);
@@ -2128,11 +2226,11 @@ mod tests {
         assert!(clips[0].reviewed);
 
         // 2) Repeated idempotent call and switching false -> pos keep 1 clip without duplicates.
-        let again = records.review_wake("w111111", "false", &pcm, 0.91, 10).await.unwrap();
+        let again = records.review_wake(&Profile::default(), "w111111", "false", &pcm, 0.91, 10).await.unwrap();
         assert_eq!(again["kind"], "false");
         assert_eq!(records.list_dir(CLIPS).len(), 1);
 
-        let relabeled = records.review_wake("w111111", "pos", &pcm, 0.91, 10).await.unwrap();
+        let relabeled = records.review_wake(&Profile::default(), "w111111", "pos", &pcm, 0.91, 10).await.unwrap();
         assert_eq!(relabeled["kind"], "pos");
         let clips = records.list_dir(CLIPS);
         assert_eq!(clips.len(), 1);
@@ -2140,12 +2238,12 @@ mod tests {
         assert!(clips[0].reviewed);
 
         // 3) Direct reviewed save when train_mode=false + late save_soon for same wake_id does not duplicate.
-        let direct = records.review_wake("w222222", "false", &pcm, 0.88, 10).await.unwrap();
+        let direct = records.review_wake(&Profile::default(), "w222222", "false", &pcm, 0.88, 10).await.unwrap();
         assert_eq!(direct["status"], "saved");
         assert_eq!(direct["kind"], "false");
         assert_eq!(records.list_dir(CLIPS).len(), 2);
 
-        records.save_soon(&rt, "pos", pcm.clone(), 0.88, Some(1500), 10, Some("w222222".into()));
+        records.save_soon(&rt, Profile::default(), "pos", pcm.clone(), 0.88, Some(1500), 10, Some("w222222".into()));
         for _ in 0..20 {
             if !records.write_pending.load(Ordering::Acquire) {
                 break;
@@ -2154,19 +2252,19 @@ mod tests {
         }
         assert_eq!(records.list_dir(CLIPS).len(), 2);
 
-        let snap = records.snapshot(false, true, 10, false, false).await;
+        let snap = records.snapshot(&Profile::default(), false, true, 10, false, false).await;
         assert_eq!(snap["mode"], false);
         assert_eq!(snap["voice_review"], true);
 
         // 4) Low free disk space and full reviewed budget surface errors instead of returning Ok.
         let low_disk = records
-            .save_with_meta("false", &pcm, 0.9, Some(1500), 100, true, || Some(4 << 20))
+            .save_with_meta(&Profile::default(), "false", &pcm, 0.9, Some(1500), 100, true, || Some(4 << 20))
             .unwrap_err();
         assert!(low_disk.contains("5 МБ"));
 
         let keep_path = root.join(CLIPS).join("pos").join("full_r.wav");
         fs::File::create(&keep_path).unwrap().set_len(1 << 20).unwrap();
-        let full_err = records.review_wake("w999999", "false", &pcm, 0.95, 1).await.unwrap_err();
+        let full_err = records.review_wake(&Profile::default(), "w999999", "false", &pcm, 0.95, 1).await.unwrap_err();
         assert!(full_err.contains("лимит") || full_err.contains("5 МБ"));
 
         let _ = fs::remove_dir_all(root);

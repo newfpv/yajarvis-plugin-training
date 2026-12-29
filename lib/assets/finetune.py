@@ -1,18 +1,18 @@
-"""Дообучение слова «Джарвис» на записях с колонки — поверх модели, которая уже стоит (wake.bin).
+"""Дообучение выбранной фразы на записях с колонки — поверх модели, которая уже стоит (wake.bin).
 
     pip install torch numpy
     python finetune.py                 # из распакованной папки архива
 
 Что делает:
   1. берёт wake.bin из архива — модель, которая сейчас на колонке;
-  2. дообучает её на pos/ (настоящие «Джарвис»), false/ (ложные срабатывания) и bg/ (фон комнаты).
+  2. дообучает её на pos/ (подтверждённые обращения), false/ (ложные срабатывания) и bg/ (фон комнаты).
      Веса держатся рядом с исходными (L2-SP), поэтому модель не «забывает» то, чему её учили раньше;
   3. сравнивает «до» и «после» на отложенных записях и сохраняет wake_new.bin.
-Загрузите wake_new.bin в настройках: «Обучение» → «Загрузить модель». Прежняя модель сохранится,
+Загрузите wake_new.bin в настройках: «Обучение слова» → «Новая фраза». Прежняя модель сохранится,
 её можно вернуть одной кнопкой. Видеокарта не обязательна: на процессоре — пара минут.
 
 Полезные ключи: --steps 1200 (дольше учить), --sens 7 (какую чувствительность вы ставите на колонке),
---all (учить на всех записях, без отложенных для проверки), --near-pos (считать near/*_r.wav «Джарвисом»).
+--all (учить на всех записях, без отложенных для проверки), --near-pos (считать near/*_r.wav обращениями).
 """
 import argparse, glob, json, math, os, random, struct, sys, time, wave
 
@@ -125,7 +125,7 @@ def read_wav(p, sr):
 def load_dir(root, name, sr, only_reviewed=False):
     out = []
     for p in sorted(glob.glob(os.path.join(root, name, "*.wav"))):
-        if only_reviewed and "_r" not in os.path.basename(p):
+        if only_reviewed and not p.endswith("_r.wav"):
             continue
         x = read_wav(p, sr)
         if x is not None and len(x) > sr // 2:
@@ -202,7 +202,7 @@ def report(tag, model, feat, val, clip, noise, thr, dev, bg_val):
     rec = sum(p >= thr for p in pos)
     fa = sum(p >= thr for p in neg)
     avg = lambda v: f"{sum(v) / len(v):.2f}" if v else "—"
-    line = (f"  {tag}: узнаёт {rec}/{len(pos)} «Джарвис» (уверенность в среднем {avg(pos)}), "
+    line = (f"  {tag}: узнаёт {rec}/{len(pos)} обращений (уверенность в среднем {avg(pos)}), "
             f"срабатывает зря на {fa}/{len(neg)} ложных ({avg(neg)})")
     if len(bg_val) > clip:
         fb = hits(probs(model, feat, bg_val, dev), thr)
@@ -223,7 +223,7 @@ def main():
     ap.add_argument("--keep", type=float, default=2e-3, help="насколько держаться исходных весов (L2-SP)")
     ap.add_argument("--sens", type=int, default=0, help="чувствительность 1..10 для проверки (по умолчанию — как на колонке)")
     ap.add_argument("--all", action="store_true", help="учить на всех записях, без отложенных для проверки")
-    ap.add_argument("--near-pos", action="store_true", help="near/*_r.wav (проверенные вами) — тоже «Джарвис»")
+    ap.add_argument("--near-pos", action="store_true", help="near/*_r.wav (проверенные вами) — тоже обращения")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
@@ -232,25 +232,37 @@ def main():
     src = a.model or os.path.join(a.dir, "wake.bin")
     if not os.path.exists(src):
         sys.exit(f"нет {src}: положите рядом модель с колонки или укажите --model")
-    hdr, w = load_bin(src)
-    sr = hdr["sample_rate"]
+    try:
+        with open(os.path.join(a.dir, "wake.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = {}
+    a.sens = a.sens or int(meta.get("sensitivity") or 5)
+    print("Фраза —", meta.get("phrase", "Джарвис"))
+    with open(src, "rb") as f:
+        oww = f.read(4) in (b"OWWH", b"OWH2")
+    if oww:
+        sr = 16000
+    else:
+        hdr, w = load_bin(src)
+        sr = hdr["sample_rate"]
+        thr = hdr["thresholds"][max(1, min(10, a.sens)) - 1]
     clip = int(CLIP_S * sr)
-    if not a.sens:  # как стоит на колонке (wake.json в архиве), иначе 5
-        try:
-            a.sens = int(json.load(open(os.path.join(a.dir, "wake.json"), encoding="utf-8")).get("sensitivity") or 5)
-        except (OSError, ValueError):
-            a.sens = 5
-    thr = hdr["thresholds"][max(1, min(10, a.sens)) - 1]
-
-    pos = load_dir(a.dir, "pos", sr)
+    # Legacy archives had no profile metadata and may lack review tags.
+    reviewed = "profile_id" in meta
+    pos = load_dir(a.dir, "pos", sr, only_reviewed=reviewed)
     if a.near_pos:
         pos += load_dir(a.dir, "near", sr, only_reviewed=True)
-    false = load_dir(a.dir, "false", sr)
+    false = load_dir(a.dir, "false", sr, only_reviewed=reviewed)
     bgs = load_dir(a.dir, "bg", sr)
-    print(f"записи: «Джарвис» {len(pos)}, ложные {len(false)}, фон {len(bgs)} ({sum(map(len, bgs)) / sr / 60:.1f} мин); "
+    print(f"записи: обращений {len(pos)}, ложные {len(false)}, фон {len(bgs)} ({sum(map(len, bgs)) / sr / 60:.1f} мин); "
           f"считаю на {'видеокарте' if dev.type == 'cuda' else 'процессоре'}")
     if len(pos) < 5 and len(false) < 5:
-        sys.exit("записей слишком мало — включите на колонке режим обучения и поговорите с Джарвисом пару дней")
+        sys.exit("записей слишком мало — включите на колонке режим обучения и разметьте примеры")
+
+    if oww:
+        from finetune_oww import train
+        return train(a, src, dev, (pos, false, bgs))
 
     # отложенные для честной проверки: каждая 6-я запись
     val = {"pos": [], "false": []}
@@ -297,7 +309,7 @@ def main():
         logits = model(feat(x))[:, WARM - 2:]
         loss = F.binary_cross_entropy_with_logits(logits.max(1).values, y)
         neg = y == 0
-        if neg.any():  # у «не Джарвиса» давим и широкие пики
+        if neg.any():  # у ложных срабатываний давим и широкие пики
             loss = loss + 0.3 * F.softplus(torch.logsumexp(logits[neg], 1) - math.log(logits.shape[1])).mean()
         loss = loss + a.keep * sum(((p - r) ** 2).sum() for p, r in zip(model.parameters(), ref))
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
@@ -312,7 +324,7 @@ def main():
             print("  ⚠ на отложенных стало хуже — попробуйте --steps 400 или --keep 5e-3; модель всё равно сохраню")
     out = a.out or os.path.join(a.dir, "wake_new.bin")
     save_bin(out, hdr, model)
-    print(f"готово: {out} — загрузите в настройках: «Обучение» → «Загрузить модель»")
+    print(f"готово: {out} — загрузите в настройках: «Обучение слова» → «Новая фраза»")
 
 
 if __name__ == "__main__":

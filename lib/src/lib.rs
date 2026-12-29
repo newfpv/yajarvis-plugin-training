@@ -1,5 +1,7 @@
 //! Local enrollment on the same feature extractor used by the speaker.
 use jarvis_dsp::oww::Oww;
+mod refine;
+pub use refine::{Example, can_refine, refine};
 
 const RATE: usize = 16_000;
 const HOP: usize = 1280;

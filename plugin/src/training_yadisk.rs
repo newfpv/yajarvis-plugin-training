@@ -1,5 +1,6 @@
 //! Yandex Disk OAuth 2.0 (Device Code Flow) + REST API client for isolated `app:/` storage.
 use crate::{
+    profile::Profile,
     storage::{rand_hex, short, user_agent, write_atomic},
     training_records::{KINDS, MAX_CLIP, decode_clip_bytes, valid_name},
 };
@@ -172,18 +173,6 @@ fn valid_transfer_url(url: &Url, allow_insecure: bool) -> bool {
         || host.ends_with(".yandex.net")
         || host.ends_with(".yandex.ru")
         || host.ends_with(".yandex.com")
-}
-
-fn valid_operation_url(url: &Url, disk_base: &str, allow_insecure: bool) -> bool {
-    let Ok(base) = Url::parse(disk_base) else {
-        return false;
-    };
-    url.scheme() == base.scheme()
-        && url.host_str() == base.host_str()
-        && url.port() == base.port()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && (allow_insecure || url.scheme() == "https")
 }
 
 fn build_clients(allow_insecure: bool) -> (reqwest::Client, reqwest::Client) {
@@ -1157,53 +1146,13 @@ impl YandexDisk {
         Ok(())
     }
 
-    pub async fn clear_clips(&self) -> Result<(), String> {
-        if !self.is_connected() {
-            return Ok(());
-        }
-        let resp = self
-            .api_request(
-                Method::DELETE,
-                "/resources",
-                &[("path", "app:/clips"), ("permanently", "true")],
-            )
-            .await?;
-        let status = resp.status();
-        if status == StatusCode::ACCEPTED {
-            if let Ok(body) = resp.json::<Value>().await
-                && let Some(href) = body["href"].as_str()
-                && let Ok(op_url) = Url::parse(href)
-                && valid_operation_url(&op_url, &self.disk_base, self.allow_insecure)
-            {
-                let token = self.valid_token().await?;
-                for _ in 0..30 {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let Ok(poll) = self
-                        .api
-                        .get(op_url.clone())
-                        .header("Authorization", format!("OAuth {token}"))
-                        .send()
-                        .await
-                    else {
-                        break;
-                    };
-                    if let Ok(op) = poll.json::<Value>().await
-                        && matches!(op["status"].as_str(), Some("success" | "failed"))
-                    {
-                        break;
-                    }
-                }
+    pub async fn clear_clips(&self, profile: &Profile) -> Result<(), String> {
+        // The app:/clips folder is shared by all profiles, including legacy clips.
+        for clip in self.list_clips(true).await? {
+            if profile.owns(&clip.name) {
+                self.move_clip(&clip.kind, &clip.name, "delete").await?;
             }
-        } else if !status.is_success() && status != StatusCode::NOT_FOUND {
-            return Err(disk_error(status));
         }
-        let _ = self.ensure_folders().await;
-        let mut s = self.state.lock().unwrap();
-        s.clip_cache.clear();
-        s.list_cache = Some(ListCache {
-            fetched_at: Instant::now(),
-            clips: Vec::new(),
-        });
         Ok(())
     }
 }
@@ -1577,8 +1526,15 @@ mod tests {
         assert_eq!(clips[0].name, "clip1_r.wav");
         assert!(clips[0].reviewed);
 
-        // Clear all remote clips.
-        disk.clear_clips().await.unwrap();
+        // Clearing one profile must not delete other clips in the app folder.
+        let profile = Profile::parse(&"ad".repeat(16)).unwrap();
+        let name = format!("{}test_r.wav", profile.prefix());
+        disk.upload_clip("pos", &name, wav.clone(), "2026-11-25T10:00:00Z".into()).await.unwrap();
+        disk.clear_clips(&Profile::default()).await.unwrap();
+        let clips = disk.list_clips(true).await.unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, name);
+        disk.clear_clips(&profile).await.unwrap();
         assert!(disk.list_clips(true).await.unwrap().is_empty());
 
         // Disconnect removes persisted credentials.
