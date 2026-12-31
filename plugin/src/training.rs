@@ -139,6 +139,12 @@ impl Training {
                     .review_wake(&profile, wake_id, label, &pcm, prob, limit)
                     .await
             }
+            "training.mark_wake" => {
+                self.records.mark_wake(&profile, field("wake_id")?, field("label")?).await
+            }
+            "training.summary" => {
+                self.records.summary(&profile, params["limit"].as_i64().unwrap_or(1)).await
+            }
             "training.background.status" => Ok(self.records.background.status()),
             "training.background.start" => {
                 let minutes = params["minutes"]

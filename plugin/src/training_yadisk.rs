@@ -2,7 +2,7 @@
 use crate::{
     profile::Profile,
     storage::{rand_hex, short, user_agent, write_atomic},
-    training_records::{KINDS, MAX_CLIP, decode_clip_bytes, valid_name},
+    training_records::{KINDS, MAX_CLIP, clip_stem, decode_clip_bytes, valid_name},
 };
 use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -1079,7 +1079,7 @@ impl YandexDisk {
         if !KINDS.contains(&to) {
             return Err("Неверное имя записи".into());
         }
-        let stem = name.trim_end_matches(".wav").trim_end_matches("_r");
+        let stem = clip_stem(name);
         let new_name = format!("{stem}_r.wav");
         if !valid_name(&new_name) {
             return Err("Неверное имя записи".into());
