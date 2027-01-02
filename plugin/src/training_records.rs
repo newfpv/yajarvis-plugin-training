@@ -29,6 +29,9 @@ const SNAPSHOT_CLIPS_LIMIT: usize = 2500;
 const LOCAL_KEEP_REVIEW: usize = 100;
 const PREFETCH_CONCURRENCY: usize = 4;
 pub(crate) const KINDS: [&str; 4] = ["pos", "false", "near", "bg"];
+/// Чем кончается имя разобранной записи.
+const HUMAN: &str = "_r.wav";
+const AUTO: &str = "_a.wav";
 const CLIPS: &str = "rust-clips";
 const OLD_CLIPS: &str = "clips";
 const REVIEW_CACHE: &str = "review-cache";
@@ -45,6 +48,9 @@ pub struct Clip {
     pub kind: String,
     pub name: String,
     pub reviewed: bool,
+    /// Разложил сам Джарвис. Ответ человека важнее и эту пометку заменяет.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
     pub size: u64,
     pub time: String,
     pub storage: &'static str,
@@ -436,7 +442,7 @@ impl Records {
             let old_clips = records.list_dir(OLD_CLIPS);
             let local_unreviewed = clips
                 .iter()
-                .filter(|c| needs_review_clip(&c.kind, c.reviewed))
+                .filter(|c| needs_review_clip(&c.kind, sorted(&c.name)))
                 .count();
             let want = LOCAL_KEEP_REVIEW.saturating_sub(local_unreviewed);
             let local_keys: HashSet<(String, String)> = clips
@@ -448,7 +454,7 @@ impl Records {
             let mut candidates: Vec<_> = remote
                 .into_iter()
                 .filter(|rc| {
-                    needs_review_clip(&rc.kind, rc.reviewed)
+                    needs_review_clip(&rc.kind, sorted(&rc.name))
                         && !local_keys.contains(&(rc.kind.clone(), rc.name.clone()))
                 })
                 .collect();
@@ -520,7 +526,7 @@ impl Records {
     }
 
     fn cache_review_clip(&self, kind: &str, name: &str, wav: &[u8]) {
-        if !needs_review_clip(kind, name.ends_with("_r.wav")) {
+        if !needs_review_clip(kind, sorted(name)) {
             return;
         }
         let compressed = compress(wav).unwrap_or_else(|_| wav.to_vec());
@@ -545,7 +551,7 @@ impl Records {
 
     fn read_local_any(&self, kind: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
         let _lock = self.files.lock().unwrap();
-        for candidate in std::iter::once(name.to_owned()).chain(alt_review_name(name)) {
+        for candidate in std::iter::once(name.to_owned()).chain(alt_review_names(name)) {
             if let Ok((path, _)) = self.locate(kind, &candidate) {
                 return read_clip(&path).map(Some);
             }
@@ -562,7 +568,7 @@ impl Records {
                     if other_kind == kind {
                         continue;
                     }
-                    for candidate in [format!("{stem}.wav"), format!("{stem}_r.wav")] {
+                    for candidate in [format!("{stem}.wav"), format!("{stem}_r.wav"), format!("{stem}{AUTO}")] {
                         if let Ok(path) = self.path(dir, other_kind, &candidate)
                             && let Some(wav) = read_clip_if_present(&path)?
                         {
@@ -615,7 +621,8 @@ impl Records {
                     .to_string();
                 output.push(Clip {
                     kind: kind.into(),
-                    reviewed: name.ends_with("_r.wav"),
+                    reviewed: name.ends_with(HUMAN),
+                    auto: name.ends_with(AUTO),
                     trigger_ms: parse_trigger_ms(&name),
                     name,
                     size: meta.len(),
@@ -636,8 +643,9 @@ impl Records {
         clips
     }
 
-    // Keep refinement bounded on small stations. Only explicit answers and
-    // background may train the classifier. Never assume that a hit is correct.
+    // Keep refinement bounded on small stations. Only explicit answers, clips
+    // sorted by the core and background may train the classifier. A bare hit is
+    // never assumed to be correct, and a person's answers go first.
     pub async fn examples(self: &Arc<Self>, profile: &Profile) -> Result<Vec<jarvis_wake_train::Example>, String> {
         let records = self.clone();
         let mut clips = tokio::task::spawn_blocking(move || {
@@ -649,6 +657,7 @@ impl Records {
             clips.extend(self.yadisk.list_clips(true).await?.into_iter().map(|c| (c.time, c.kind, c.name)));
         }
         clips.sort_unstable_by(|a, b| b.cmp(a));
+        clips.sort_by_key(|(_, _, name)| name.ends_with(AUTO));
         let mut seen = HashSet::new();
         let mut examples = Vec::new();
         let header = pcm_wav(&[]);
@@ -658,8 +667,8 @@ impl Records {
                 continue;
             }
             let remaining = match kind.as_str() {
-                "pos" if name.ends_with("_r.wav") => &mut pos,
-                "false" if name.ends_with("_r.wav") => &mut false_hits,
+                "pos" if sorted(&name) => &mut pos,
+                "false" if sorted(&name) => &mut false_hits,
                 "bg" => &mut background,
                 _ => continue,
             };
@@ -741,11 +750,13 @@ impl Records {
                     for rc in remote.into_iter().filter(|rc| profile.owns(&rc.name)) {
                         if seen.insert((rc.kind.clone(), rc.name.clone())) {
                             remote_count += 1;
+                            let rc_auto = rc.name.ends_with(AUTO);
                             clips.push(Clip {
                                 kind: rc.kind,
                                 trigger_ms: parse_trigger_ms(&rc.name),
                                 name: rc.name,
                                 reviewed: rc.reviewed,
+                                auto: rc_auto,
                                 size: rc.size,
                                 time: rc.time,
                                 storage: "yadisk",
@@ -772,6 +783,7 @@ impl Records {
         json!({
             "profile_id": profile.id(),
             "can_refine": can_refine,
+            "can_auto": true,
             "mode": mode,
             "voice_review": voice_review,
             "limit_mb": limit.clamp(1, MAX_LIMIT_MB),
@@ -864,6 +876,7 @@ impl Records {
         clips.sort_by_key(|clip| {
             (
                 clip.reviewed,
+                clip.auto,
                 !matches!(clip.kind.as_str(), "bg" | "near"),
                 clip.time.clone(),
             )
@@ -917,9 +930,8 @@ impl Records {
                     return Ok(wav);
                 }
                 Err(err) if err.contains("не найдена") => {
-                    if let Some(alt) = alt_review_name(name)
-                        && let Ok(wav) = self.yadisk.download_clip(kind, &alt).await
-                    {
+                    for alt in alt_review_names(name) {
+                        let Ok(wav) = self.yadisk.download_clip(kind, &alt).await else { continue };
                         let records = self.clone();
                         let k = kind.to_owned();
                         let w = wav.clone();
@@ -979,13 +991,13 @@ impl Records {
         let to_owned = to.to_owned();
         let moved_local = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             let _lock = records.files.lock().unwrap();
-            for candidate in std::iter::once(name_owned.clone()).chain(alt_review_name(&name_owned)) {
+            for candidate in std::iter::once(name_owned.clone()).chain(alt_review_names(&name_owned)) {
                 if let Ok(cache_path) = records.path(REVIEW_CACHE, &kind_owned, &candidate) {
                     let _ = fs::remove_file(cache_path);
                 }
             }
             let found = records.locate(&kind_owned, &name_owned).ok().or_else(|| {
-                alt_review_name(&name_owned).and_then(|alt| records.locate(&kind_owned, &alt).ok())
+                alt_review_names(&name_owned).iter().find_map(|alt| records.locate(&kind_owned, alt).ok())
             });
             let Some((source, dir)) = found else {
                 if to_owned != "delete" {
@@ -1048,11 +1060,10 @@ impl Records {
             match res {
                 Ok(()) => {}
                 Err(ref err) if err.contains("не найдена") && to != "delete" => {
-                    let recovered = if let Some(alt) = alt_review_name(name) {
-                        self.yadisk.move_clip(kind, &alt, to).await.is_ok()
-                    } else {
-                        false
-                    };
+                    let mut recovered = false;
+                    for alt in alt_review_names(name) {
+                        recovered = recovered || self.yadisk.move_clip(kind, &alt, to).await.is_ok();
+                    }
                     if !recovered && !self.yadisk.has_cached_clip(to, &reviewed_name) {
                         return res.map(|_| String::new());
                     }
@@ -1070,6 +1081,81 @@ impl Records {
             });
         }
         Err("Запись не найдена".into())
+    }
+
+    /// Ядро само решило, что это было: `pos` — звали, `false` — послышалось, `near` — неясно.
+    /// Ответ человека не трогаем. Неясную запись кладём к сомнительным без пометки: её ещё можно разобрать.
+    pub async fn mark_wake(self: &Arc<Self>, profile: &Profile, wake_id: &str, label: &str) -> Result<Value, String> {
+        if !matches!(label, "false" | "pos" | "near") {
+            return Err("Неверная метка разметки".into());
+        }
+        let scoped = format!("{}:{wake_id}", profile.id());
+        let _guard = self.save_lock.lock().await;
+        let Some((kind, name)) = self.find_wake(&scoped) else {
+            return Ok(json!({"status": "missing"}));
+        };
+        if name.ends_with(HUMAN) {
+            return Ok(json!({"status": "reviewed", "kind": kind}));
+        }
+        let new_name = if label == "near" { format!("{}.wav", clip_stem(&name)) } else { format!("{}{AUTO}", clip_stem(&name)) };
+        let records = self.clone();
+        let (from, old, to, new) = (kind, name, label.to_owned(), new_name.clone());
+        let moved = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let _lock = records.files.lock().unwrap();
+            // Не на колонке: место освободили или запись уже на Диске. Разбирать там её будет человек.
+            let Ok((source, dir)) = records.locate(&from, &old) else { return Ok(false) };
+            let target = records.path(dir, &to, &new)?;
+            if target != source {
+                fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+                fs::rename(source, target).map_err(|e| e.to_string())?;
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if !moved {
+            return Ok(json!({"status": "missing"}));
+        }
+        self.remember_wake(&scoped, label, &new_name);
+        self.start_offload();
+        Ok(json!({"status": "marked", "kind": label, "name": new_name}))
+    }
+
+    /// Сколько записей уже собрано. Без обращения к сети: Диск считаем по последнему известному списку.
+    pub async fn summary(self: &Arc<Self>, profile: &Profile, limit: i64) -> Result<Value, String> {
+        let records = self.clone();
+        let (local, free) = tokio::task::spawn_blocking(move || {
+            let _lock = records.files.lock().unwrap();
+            (records.list_local(), crate::storage::free_bytes(&records.root))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let used = local.iter().filter(|c| c.dir == CLIPS).map(|c| c.size).sum::<u64>();
+        let budget = (limit.clamp(1, max_limit_mb_for_disk(used, free)) as u64) << 20;
+        let connected = self.yadisk.is_connected();
+        let remote = if connected { self.yadisk.cached_clips() } else { Vec::new() };
+        let mut seen = HashSet::new();
+        let mut counts = std::collections::BTreeMap::from(KINDS.map(|kind| (kind, 0usize)));
+        let mut uploaded = 0usize;
+        let names = local.iter().map(|c| (c.kind.as_str(), c.name.as_str(), false))
+            .chain(remote.iter().map(|c| (c.kind.as_str(), c.name.as_str(), true)));
+        for (kind, name, on_disk) in names {
+            if !profile.owns(name) || !seen.insert(clip_stem(name)) {
+                continue;
+            }
+            uploaded += usize::from(on_disk);
+            if let Some(count) = counts.get_mut(kind) {
+                *count += 1;
+            }
+        }
+        Ok(json!({
+            "total": seen.len(),
+            "counts": counts,
+            "uploaded": uploaded,
+            "cloud": if connected { "Яндекс Диск" } else { "" },
+            // Без облака новые записи скоро начнут вытеснять старые.
+            "full": !connected && used.saturating_mul(10) >= budget.saturating_mul(9),
+        }))
     }
 
     /// Переместить (или сохранить с пометкой `_r`) запись конкретного wake-события по голосовой разметке.
@@ -1395,7 +1481,7 @@ pub(crate) fn review_priority(kind: &str) -> u8 {
 
 pub(crate) fn parse_trigger_ms(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".wav")?;
-    let stem = stem.strip_suffix("_r").unwrap_or(stem);
+    let stem = stem.strip_suffix("_r").or_else(|| stem.strip_suffix("_a")).unwrap_or(stem);
     let (_, tail) = stem.rsplit_once("_t")?;
     if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1406,7 +1492,7 @@ pub(crate) fn parse_trigger_ms(name: &str) -> Option<u32> {
 fn keep_review_set(clips: &[Clip]) -> HashSet<(String, String)> {
     let mut review: Vec<&Clip> = clips
         .iter()
-        .filter(|c| needs_review_clip(&c.kind, c.reviewed))
+        .filter(|c| needs_review_clip(&c.kind, sorted(&c.name)))
         .collect();
     review.sort_by(|a, b| {
         review_priority(&a.kind)
@@ -1500,18 +1586,20 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn clip_stem(name: &str) -> &str {
-    let s = name.strip_suffix(".wav").unwrap_or(name);
-    s.strip_suffix("_r").unwrap_or(s)
+/// Запись разобрана: человеком (`_r`) или самим Джарвисом (`_a`).
+pub(crate) fn sorted(name: &str) -> bool {
+    name.ends_with(HUMAN) || name.ends_with(AUTO)
 }
 
-fn alt_review_name(name: &str) -> Option<String> {
-    let stem = name.strip_suffix(".wav")?;
-    if let Some(base) = stem.strip_suffix("_r") {
-        Some(format!("{base}.wav"))
-    } else {
-        Some(format!("{stem}_r.wav"))
-    }
+pub(crate) fn clip_stem(name: &str) -> &str {
+    let s = name.strip_suffix(".wav").unwrap_or(name);
+    s.strip_suffix("_r").or_else(|| s.strip_suffix("_a")).unwrap_or(s)
+}
+
+/// Другие имена той же записи: её могли разобрать, пока на странице старый список.
+fn alt_review_names(name: &str) -> Vec<String> {
+    let stem = clip_stem(name);
+    [".wav", HUMAN, AUTO].iter().map(|end| format!("{stem}{end}")).filter(|other| other != name).collect()
 }
 
 pub(crate) fn decode_clip_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1683,6 +1771,76 @@ mod tests {
 
     fn jbody(value: Value) -> ([(header::HeaderName, &'static str); 1], String) {
         ([(header::CONTENT_TYPE, "application/json")], value.to_string())
+    }
+
+    #[tokio::test]
+    async fn jarvis_sorts_his_own_clips_but_never_overrides_a_person() {
+        let root = std::env::temp_dir().join(format!("jarvis-mark-{}", rand_hex(8)));
+        let records = Records::new(root.clone());
+        let own = Profile::default();
+        let pcm = vec![900i16; RATE * 2];
+        let save = |id: &'static str| {
+            let name = records
+                .save_with_meta(&own, "pos", &pcm, 0.9, Some(1500), 10, false, || None)
+                .unwrap()
+                .unwrap();
+            records.remember_wake(&format!(":{id}"), "pos", &name);
+            name
+        };
+        for id in ["call", "noise", "vague", "person"] {
+            save(id);
+        }
+        assert_eq!(records.mark_wake(&own, "call", "pos").await.unwrap()["status"], "marked");
+        assert_eq!(records.mark_wake(&own, "noise", "false").await.unwrap()["kind"], "false");
+        assert_eq!(records.mark_wake(&own, "vague", "near").await.unwrap()["kind"], "near");
+        assert_eq!(records.mark_wake(&own, "never", "pos").await.unwrap()["status"], "missing");
+        assert!(records.mark_wake(&own, "call", "bg").await.is_err());
+        // Человек уже ответил: пометка Джарвиса его ответ не меняет.
+        records.review_wake(&own, "person", "false", &pcm, 0.9, 10).await.unwrap();
+        assert_eq!(records.mark_wake(&own, "person", "pos").await.unwrap()["status"], "reviewed");
+        records.save_with_meta(&own, "bg", &pcm, 0.1, None, 10, false, || None).unwrap();
+
+        let snapshot = records.snapshot(&own, true, false, 10, false, false).await;
+        assert_eq!(snapshot["can_auto"], true);
+        assert_eq!(snapshot["counts"], json!({"bg": 1, "false": 2, "near": 1, "pos": 1}));
+        let clips = snapshot["clips"].as_array().unwrap();
+        let find = |kind: &str, auto: bool| clips.iter().find(|c| c["kind"] == kind && (c["auto"] == true) == auto).unwrap();
+        assert_eq!(find("pos", true)["reviewed"], false);
+        assert_eq!(find("pos", true)["trigger_ms"], 1500);
+        assert_eq!(find("false", false)["reviewed"], true);
+        assert_eq!(find("near", false)["reviewed"], false);
+        // Разбирать человеку осталось только неясную запись.
+        let local = records.list_local();
+        let todo: Vec<_> = local.iter().filter(|c| needs_review_clip(&c.kind, sorted(&c.name))).collect();
+        assert_eq!(todo.len(), 1);
+        assert_eq!(todo[0].kind, "near");
+        // В обучение идут и ответы человека, и пометки Джарвиса, но не неясное.
+        let examples = records.examples(&own).await.unwrap();
+        assert_eq!((examples.len(), examples.iter().filter(|e| e.positive).count()), (4, 1));
+
+        // Ответ человека заменяет пометку Джарвиса, даже если страница помнит старое имя.
+        let marked = find("pos", true)["name"].as_str().unwrap().to_owned();
+        records.move_clip("pos", &marked.replace(AUTO, ".wav"), "false").await.unwrap();
+        let left = records.list_local();
+        assert!(left.iter().all(|c| c.kind != "pos"));
+        assert_eq!(left.iter().filter(|c| c.kind == "false" && c.reviewed).count(), 2);
+
+        let summary = records.summary(&own, 10).await.unwrap();
+        assert_eq!((&summary["total"], &summary["counts"]["false"], &summary["cloud"]), (&json!(5), &json!(3), &json!("")));
+        assert_eq!((&summary["uploaded"], &summary["full"]), (&json!(0), &json!(false)));
+        records.stop();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_sorted_clip_is_found_by_any_of_its_names() {
+        for name in ["a_t10.wav", "a_t10_r.wav", "a_t10_a.wav"] {
+            assert_eq!(clip_stem(name), "a_t10");
+            assert_eq!(parse_trigger_ms(name), Some(10));
+            assert_eq!(alt_review_names(name).len(), 2);
+            assert!(!alt_review_names(name).contains(&name.to_string()));
+        }
+        assert!(sorted("a_a.wav") && sorted("a_r.wav") && !sorted("a.wav"));
     }
 
     #[tokio::test]

@@ -125,7 +125,8 @@ def read_wav(p, sr):
 def load_dir(root, name, sr, only_reviewed=False):
     out = []
     for p in sorted(glob.glob(os.path.join(root, name, "*.wav"))):
-        if only_reviewed and not p.endswith("_r.wav"):
+        # _r — разобрал человек, _a — сам Джарвис
+        if only_reviewed and not p.endswith(("_r.wav", "_a.wav")):
             continue
         x = read_wav(p, sr)
         if x is not None and len(x) > sr // 2:
